@@ -27,6 +27,9 @@ const HOLD: u32 = 0xe0a84c;
 const PRIORITY: u32 = 0x6aa6ff;
 const ERROR: u32 = 0xe5645c;
 
+/// [`ERROR`] for writing in, on anything here.
+const ERROR_TEXT: u32 = 0xf08a83;
+
 /// Signal level that fills a channel's meter, in dB over the noise floor.
 const METER_FULL_DB: f32 = 40.0;
 const REFRESH: Duration = Duration::from_millis(150);
@@ -80,6 +83,8 @@ pub struct ScannerApp {
     expanded: Option<usize>,
     active_only: bool,
     volume: f32,
+    /// No sound. Kept here so that it outlasts the scan being restarted.
+    muted: bool,
     /// Bring every channel to the same loudness.
     normalize: bool,
     squelch_db: f32,
@@ -119,6 +124,7 @@ impl ScannerApp {
             expanded: None,
             active_only: false,
             volume: saved(db.as_ref(), "volume", 3.0),
+            muted: false,
             normalize: saved(db.as_ref(), "normalize", true),
             squelch_db: saved(db.as_ref(), "squelch_db", 6.0),
             gain: saved(db.as_ref(), "gain", defaults.gain),
@@ -252,6 +258,7 @@ impl ScannerApp {
                 let history = std::mem::take(&mut self.history);
                 let session = Session::start_after(plan, config, self.volume, self.squelch_db, history);
                 session.controls.set_normalize(self.normalize);
+                session.controls.set_muted(self.muted);
                 self.session = Some(session);
             }
             Err(e) => self.status = e,
@@ -289,6 +296,25 @@ impl ScannerApp {
         }
     }
 
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(s) = &self.session {
+            s.controls.set_muted(muted);
+        }
+    }
+
+    /// Ignore a channel, or stop ignoring it, and remember that.
+    fn skip(&self, c: usize, on: bool) {
+        let Some(s) = &self.session else { return };
+        s.controls.set_skipped(c, on);
+        if on && s.controls.pinned() == Some(c) {
+            s.controls.set_pinned(None);
+        }
+        if let (Some(db), Some(channel)) = (&self.db, s.plan.entries[c].channel_id) {
+            db.set_skip(channel, on).ok();
+        }
+    }
+
     fn set_normalize(&mut self, normalize: bool) {
         self.normalize = normalize;
         self.save("normalize", normalize);
@@ -313,7 +339,7 @@ impl ScannerApp {
         let stopped = live.and_then(|live| live.error.clone());
         let (title, detail, color) = match (&self.session, live) {
             (Some(_), Some(_)) if stopped.is_some() => {
-                ("Receiver stopped".to_string(), stopped.clone().unwrap(), ERROR)
+                ("Receiver stopped".to_string(), stopped.clone().unwrap(), ERROR_TEXT)
             }
             (Some(_), Some(_)) if replaying => ("Replaying".into(), "A recorded call".into(), PRIORITY),
             (Some(session), Some(live)) => match (live.playing, session.controls.pinned()) {
@@ -342,6 +368,61 @@ impl ScannerApp {
             },
             _ => ("Not scanning".into(), self.status.clone(), MUTED),
         };
+        // What can be done about it, without leaving the tab that is open.
+        let mut actions = div().flex().flex_wrap().gap_2().pt_2();
+        if let (Some(session), Some(live), false) = (&self.session, live, stopped.is_some()) {
+            if replaying {
+                actions = actions.child(button("stop-replay-now", "Stop replay", true, PRIORITY).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(s) = &this.session {
+                            s.controls.stop_replay();
+                        }
+                        cx.notify();
+                    }),
+                ));
+            } else {
+                let pinned = session.controls.pinned();
+                if let Some(c) = pinned.or(live.playing) {
+                    let held = pinned.is_some();
+                    let label = if held { "Stop holding" } else { "Hold" };
+                    actions = actions.child(button("hold-now", label, held, HOLD).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(s) = &this.session {
+                                s.controls.set_pinned((!held).then_some(c));
+                            }
+                            cx.notify();
+                        },
+                    )));
+                }
+                if let Some(c) = live.playing {
+                    actions = actions.child(button("skip-now", "Skip", false, ERROR).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.skip(c, true);
+                            cx.notify();
+                        },
+                    )));
+                }
+                if let Some(recording) = live.log.iter().find_map(|call| call.recording.clone()) {
+                    actions = actions.child(button("replay-last", "Replay last", false, PRIORITY).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = &this.session {
+                                s.controls.replay(recording.clone());
+                            }
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
+            let muted = self.muted;
+            actions = actions.child(
+                button("mute-now", if muted { "Unmute" } else { "Mute" }, muted, ERROR).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.set_muted(!muted);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
         let needs_connect = self.session.is_none() && self.radios.is_empty() || stopped.is_some();
         div()
             .flex_none()
@@ -360,6 +441,7 @@ impl ScannerApp {
                     .child(title),
             )
             .child(div().text_sm().text_color(rgb(MUTED)).child(detail))
+            .child(actions)
             .when(needs_connect, |top| {
                 top.child(
                     div()
@@ -420,17 +502,6 @@ impl ScannerApp {
         } else {
             MUTED
         };
-        // Marks that apply to the channel, shown beside its name.
-        let marks: String = [
-            (pinned, " ·hold"),
-            (priority, " ·pri"),
-            (recorded, " ·rec"),
-            (skipped, " ·skip"),
-        ]
-        .iter()
-        .filter(|m| m.0)
-        .map(|m| m.1)
-        .collect();
         let channel_id = e.channel_id;
 
         let summary =
@@ -462,9 +533,15 @@ impl ScannerApp {
                         .overflow_hidden()
                         .child(
                             div()
-                                .truncate()
-                                .text_color(rgb(color))
-                                .child(format!("{}{marks}", e.tag)),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().min_w_0().truncate().text_color(rgb(color)).child(e.tag.clone()))
+                                // Marks that apply to the channel.
+                                .children(pinned.then(|| mark("Hold", HOLD)))
+                                .children(priority.then(|| mark("Pri", PRIORITY)))
+                                .children(recorded.then(|| mark("Rec", ERROR_TEXT)))
+                                .children(skipped.then(|| mark("Skip", MUTED))),
                         )
                         .child(div().text_sm().truncate().text_color(rgb(MUTED)).child(format!(
                             "{} · {}",
@@ -537,13 +614,7 @@ impl ScannerApp {
                 )
                 .child(
                     button(("skip", c), "Skip", skipped, ERROR).on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(s) = &this.session {
-                            s.controls.set_skipped(c, !skipped);
-                            if pinned {
-                                s.controls.set_pinned(None);
-                            }
-                        }
-                        remember(this, Db::set_skip, !skipped);
+                        this.skip(c, !skipped);
                         cx.notify();
                     })),
                 )
@@ -598,15 +669,23 @@ impl ScannerApp {
                         )
                     }),
             )
-            .when(live.log.is_empty(), |log| log.child(note("Nothing heard yet.")))
+            .when(live.log.is_empty(), |log| {
+                log.child(note("Nothing heard yet. Calls appear here as they come in."))
+            })
             .children(live.log.iter().enumerate().map(|(i, call)| {
                 let who = call.name.clone();
                 let detail = format!(
-                    "{}  ·  {:+.0} dB  ·  {}{}",
+                    "{}  ·  {:+.0} dB  ·  {}{}{}",
                     call.time,
                     call.snr_db,
                     call.secs.map_or("live".to_string(), |secs| format!("{secs:.0} s")),
                     call.unit.map_or(String::new(), |unit| format!("  ·  unit {unit}")),
+                    // Something else was playing at the time.
+                    if call.played || call.secs.is_none() {
+                        ""
+                    } else {
+                        "  ·  not played"
+                    },
                 );
                 div()
                     .flex()
@@ -699,7 +778,7 @@ impl ScannerApp {
                     .px_4()
                     .py_2()
                     .text_sm()
-                    .text_color(rgb(ERROR))
+                    .text_color(rgb(ERROR_TEXT))
                     .child(self.edit_problem.clone()),
             );
         }
@@ -717,8 +796,9 @@ impl ScannerApp {
             let (id, selected) = (system.id, self.selected.contains(&system.id));
             let summary = if system.hi_hz > 0.0 {
                 format!(
-                    "{} channels · {:.1}–{:.1} MHz",
+                    "{} channel{} · {:.1}–{:.1} MHz",
                     system.channels,
+                    if system.channels == 1 { "" } else { "s" },
                     system.lo_hz / 1e6,
                     system.hi_hz / 1e6
                 )
@@ -743,7 +823,7 @@ impl ScannerApp {
                             .size_5()
                             .rounded_md()
                             .border_2()
-                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                            .border_color(rgb(if selected { ACCENT } else { MUTED }))
                             .when(selected, |mark| mark.bg(rgb(ACCENT))),
                     )
                     .child(
@@ -778,12 +858,13 @@ impl ScannerApp {
     fn settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let (volume, squelch_db, gain, scan) = (self.volume, self.squelch_db, self.gain, self.scan);
         let rate = self.rate();
-        let muted = self.session.as_ref().is_some_and(|s| s.controls.muted());
+        let muted = self.muted;
         let normalize = self.normalize;
         // One setting: its name and the control for it.
         let row = |name: &'static str, control: Div| {
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -799,7 +880,7 @@ impl ScannerApp {
             .child(row(
                 "Volume",
                 stepper(
-                    format!("{volume:.1}"),
+                    format!("{:.0}%", volume * 10.),
                     button("volume-down", "−", false, ACCENT).on_click(cx.listener(move |this, _, _, cx| {
                         this.set_volume(volume - 0.5);
                         cx.notify();
@@ -813,11 +894,9 @@ impl ScannerApp {
             .child(row(
                 "Mute",
                 div().child(
-                    button("mute", if muted { "Muted" } else { "Off" }, muted, ERROR).on_click(cx.listener(
+                    button("mute", if muted { "On" } else { "Off" }, muted, ERROR).on_click(cx.listener(
                         move |this, _, _, cx| {
-                            if let Some(s) = &this.session {
-                                s.controls.set_muted(!muted);
-                            }
+                            this.set_muted(!muted);
                             cx.notify();
                         },
                     )),
@@ -826,12 +905,12 @@ impl ScannerApp {
             .child(row(
                 "Normalize volume",
                 div().child(
-                    button("normalize", if normalize { "On" } else { "Off" }, normalize, HOLD).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    button("normalize", if normalize { "On" } else { "Off" }, normalize, ACCENT).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.set_normalize(!normalize);
                             cx.notify();
-                        }),
-                    ),
+                        },
+                    )),
                 ),
             ))
             .child(row(
@@ -870,6 +949,7 @@ impl ScannerApp {
                 "Scan mode",
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .children(SCAN_MODES.iter().map(|&(mode, saved_as, title)| {
                         button(saved_as, title, mode == scan, ACCENT).on_click(cx.listener(move |this, _, _, cx| {
@@ -884,6 +964,7 @@ impl ScannerApp {
                 "Sample rate",
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .children(self.rates.iter().enumerate().map(|(i, &offered)| {
                         let label = format!("{} MSPS", offered as f64 / 1e6);
@@ -939,6 +1020,8 @@ impl ScannerApp {
                     .flex()
                     .justify_center()
                     .py_3()
+                    .border_t_2()
+                    .border_color(rgb(if tab == current { ACCENT } else { PANEL }))
                     .text_sm()
                     .text_color(rgb(if tab == current { ACCENT } else { MUTED }))
                     .when(tab == current, |item| item.font_weight(FontWeight::BOLD))
@@ -1012,7 +1095,20 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active
         .text_sm()
         .bg(rgb(bg))
         .text_color(rgb(fg))
+        .active(|style| style.opacity(0.7))
         .child(label.into())
+}
+
+/// A mark that has been put on a channel.
+fn mark(label: &'static str, color: u32) -> Div {
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(RAISED))
+        .text_xs()
+        .text_color(rgb(color))
+        .child(label)
 }
 
 fn stepper(value: String, down: Stateful<Div>, up: Stateful<Div>) -> Div {

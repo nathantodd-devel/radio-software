@@ -3,8 +3,8 @@
 //! each channel is.
 
 use gpui::{
-    Bounds, IntoElement, ParentElement, PathBuilder, Rgba, Styled, Window, canvas, div, fill, point, px, relative, rgb,
-    size,
+    Bounds, IntoElement, ParentElement, PathBuilder, Rgba, Styled, Window, canvas, div, fill, point, prelude::*, px,
+    relative, rgb, size,
 };
 use scanner::plan::Kind;
 use scanner::session::{Live, Session, SpectrumRow};
@@ -20,6 +20,9 @@ const MIN_CELL_HEIGHT: f32 = 2.;
 /// Power shown from just under the noise floor up to this much above it.
 const RANGE_DB: f32 = 45.;
 const BELOW_FLOOR_DB: f32 = 3.;
+
+/// Length of the tick at each channel that isn't active.
+const TICK: f32 = 10.;
 
 /// What a line on the spectrum stands for.
 #[derive(Clone, Copy)]
@@ -88,7 +91,7 @@ pub fn panels(session: &Session, live: &Live, height: f32) -> Vec<gpui::AnyEleme
                         if freq_hz >= lo_hz && freq_hz <= hi_hz =>
                     {
                         let color = if live.playing == Some(c) {
-                            theme().accent
+                            theme().accent_text
                         } else {
                             theme().text
                         };
@@ -97,9 +100,10 @@ pub fn panels(session: &Session, live: &Live, height: f32) -> Vec<gpui::AnyEleme
                     _ => None,
                 })
                 .collect();
+            let middle = format!("{:.3}", (lo_hz + hi_hz) / 2e6);
             let caption = match several {
-                true => format!("{}  ·  {:.3}–{:.3} MHz", receiver.name, lo_hz / 1e6, hi_hz / 1e6),
-                false => format!("{:.3}–{:.3} MHz", lo_hz / 1e6, hi_hz / 1e6),
+                true => format!("{}  ·  {middle}", receiver.name),
+                false => middle,
             };
             let colors = theme();
             Some(
@@ -121,25 +125,38 @@ pub fn panels(session: &Session, live: &Live, height: f32) -> Vec<gpui::AnyEleme
                         .size_full(),
                     )
                     .children(labels.into_iter().map(|(at, tag, color)| {
+                        // Towards the right edge, names go left of their lines.
                         div()
                             .absolute()
                             .top(px(1.))
-                            .left(relative(at))
-                            .ml(px(3.))
+                            .when(at <= 0.85, |label| label.left(relative(at)).ml(px(3.)))
+                            .when(at > 0.85, |label| label.right(relative(1. - at)).mr(px(3.)))
+                            .px(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(colors.bg))
                             .text_xs()
                             .text_color(rgb(color))
                             .child(tag)
                     }))
+                    // The frequencies along the bottom.
                     .child(
                         div()
                             .absolute()
                             .bottom(px(2.))
-                            .right(px(6.))
-                            .px_1()
+                            .w_full()
+                            .px(px(6.))
+                            .flex()
+                            .justify_between()
                             .text_xs()
-                            .bg(rgb(colors.panel))
                             .text_color(rgb(colors.muted))
-                            .child(caption),
+                            .children(
+                                [
+                                    format!("{:.3}", lo_hz / 1e6),
+                                    caption,
+                                    format!("{:.3} MHz", hi_hz / 1e6),
+                                ]
+                                .map(|text| div().px_1().rounded_sm().bg(rgb(colors.panel)).child(text)),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -255,8 +272,14 @@ fn paint(
         };
         let mut color = rgb(color);
         color.a = alpha;
+        // Only what is on the air goes all the way down: lines for the rest
+        // would hide the waterfall, so they are ticks under the trace.
+        let (top, length) = match mark {
+            Mark::Playing | Mark::Open => (0., height),
+            _ => (trace_height - TICK, TICK),
+        };
         window.paint_quad(fill(
-            Bounds::new(at(x - line_width / 2., 0.), size(px(line_width), px(height))),
+            Bounds::new(at(x - line_width / 2., top), size(px(line_width), px(length))),
             color,
         ));
     }

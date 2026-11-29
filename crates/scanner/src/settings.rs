@@ -87,7 +87,7 @@ impl Settings {
             theme: get(db, "theme", "Default".to_string()),
             show_spectrum: get(db, "show_spectrum", true),
             sidebar_width: get(db, "sidebar_width", 220.0),
-            activity_width: get(db, "activity_width", 380.0),
+            activity_width: get(db, "activity_width", 320.0),
             spectrum_height: get(db, "spectrum_height", 170.0),
             selected: get(db, "selected", String::new())
                 .split(',')

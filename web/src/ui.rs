@@ -26,6 +26,9 @@ const HOLD: u32 = 0xe0a84c;
 const PRIORITY: u32 = 0x6aa6ff;
 const ERROR: u32 = 0xe5645c;
 
+/// [`ERROR`] for writing in, on anything here.
+const ERROR_TEXT: u32 = 0xf08a83;
+
 /// Signal level that fills a channel's meter, in dB over the noise floor.
 const METER_FULL_DB: f32 = 40.0;
 /// How long to wait before trying again after losing the server.
@@ -152,11 +155,11 @@ impl Client {
         let (title, detail, color) = if self.connection.is_none() {
             (
                 "Not connected".to_string(),
-                "Trying to reach the scanner…".to_string(),
-                ERROR,
+                "Trying to reach the scanner again…".to_string(),
+                ERROR_TEXT,
             )
         } else if let Some(problem) = &status.problem {
-            ("Not scanning".into(), problem.clone(), ERROR)
+            ("Not scanning".into(), problem.clone(), ERROR_TEXT)
         } else if status.replaying {
             ("Replaying".into(), "A recorded call".into(), PRIORITY)
         } else if let Some(playing) = status.playing.and_then(channel) {
@@ -191,11 +194,77 @@ impl Client {
             ("Scanning".into(), detail, MUTED)
         };
         let listening = self.audio.listening();
+        let muted = self.options.as_ref().is_some_and(|options| options.muted);
+        let mut actions = div().flex().flex_wrap().gap_2();
+        let mut any = false;
+        if self.connection.is_some() {
+            if status.replaying {
+                any = true;
+                actions = actions.child(self.asks(
+                    button("stop-replay-now", "Stop replay", true, PRIORITY),
+                    || ClientMessage::StopReplay,
+                    cx,
+                ));
+            } else if status.problem.is_some()
+                && (!self.channels.is_empty() || self.options.as_ref().is_some_and(|o| o.receiver.is_none()))
+            {
+                // Choosing the kind of receiver again makes the scanner look for it.
+                if let Some(device) = self.options.as_ref().map(|options| options.device.clone()) {
+                    any = true;
+                    actions = actions.child(self.asks(
+                        button("look-again", "Look for a receiver again", false, ACCENT),
+                        move || ClientMessage::SetDevice { id: device.clone() },
+                        cx,
+                    ));
+                }
+            } else {
+                if let Some(c) = status.held.or(status.playing) {
+                    let held = status.held.is_some();
+                    any = true;
+                    actions = actions.child(self.asks(
+                        button("hold-now", if held { "Stop holding" } else { "Hold" }, held, HOLD),
+                        move || ClientMessage::Hold {
+                            channel: (!held).then_some(c),
+                        },
+                        cx,
+                    ));
+                }
+                if let Some(c) = status.playing {
+                    any = true;
+                    actions = actions.child(self.asks(
+                        button("skip-now", "Skip", false, ERROR),
+                        move || ClientMessage::Skip { channel: c, on: true },
+                        cx,
+                    ));
+                }
+                if let Some(last) = status.log.iter().find(|call| call.recorded) {
+                    let call = last.id;
+                    any = true;
+                    actions = actions.child(self.asks(
+                        button("replay-last", "Replay last", false, PRIORITY),
+                        move || ClientMessage::Replay { call },
+                        cx,
+                    ));
+                }
+            }
+            if muted {
+                any = true;
+                actions = actions.child(self.asks(
+                    button("unmute-now", "Muted for everyone: unmute", true, ERROR),
+                    || ClientMessage::SetMuted { muted: false },
+                    cx,
+                ));
+            }
+        }
+        // Beside what is playing where there is room, otherwise under it.
+        let wide = self.wide;
+        let (beside, under) = match (any, wide) {
+            (false, _) => (None, None),
+            (true, true) => (Some(actions.flex_none()), None),
+            (true, false) => (None, Some(actions)),
+        };
         div()
             .flex_none()
-            .flex()
-            .items_center()
-            .gap_3()
             .px_4()
             .py_3()
             .bg(rgb(PANEL))
@@ -203,37 +272,45 @@ impl Client {
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("DMPS"))
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(color))
-                            .truncate()
-                            .child(title),
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(color))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(div().text_sm().truncate().text_color(rgb(MUTED)).child(detail)),
                     )
-                    .child(div().text_sm().truncate().text_color(rgb(MUTED)).child(detail)),
+                    .children(beside)
+                    // Sound is off until asked for: browsers won't play any
+                    // before the page has been clicked. Until then this is
+                    // the thing to press.
+                    .child(
+                        button(
+                            "listen",
+                            if listening { "Stop listening" } else { "Listen" },
+                            !listening,
+                            ACCENT,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if listening {
+                                this.audio.stop();
+                            } else {
+                                this.audio.start();
+                            }
+                            cx.notify();
+                        })),
+                    ),
             )
-            // Sound is off until asked for: browsers won't play any before
-            // the page has been clicked.
-            .child(
-                button(
-                    "listen",
-                    if listening { "Listening" } else { "Listen" },
-                    listening,
-                    ACCENT,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if listening {
-                        this.audio.stop();
-                    } else {
-                        this.audio.start();
-                    }
-                    cx.notify();
-                })),
-            )
+            .children(under.map(|actions| actions.pt_3()))
     }
 
     // ── Channels ────────────────────────────────────────────────────────
@@ -255,7 +332,10 @@ impl Client {
                     .justify_between()
                     .px_4()
                     .py_2()
-                    .child(heading(format!("{} channels", self.channels.len())))
+                    .child(heading(match self.channels.len() {
+                        1 => "1 channel".to_string(),
+                        n => format!("{n} channels"),
+                    }))
                     .child(
                         button("active-only", "Active only", active_only, ACCENT).on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -289,18 +369,6 @@ impl Client {
         } else {
             MUTED
         };
-        // Marks that apply to the channel, shown beside its name.
-        let marks: String = [
-            (held, " ·hold"),
-            (priority, " ·pri"),
-            (recorded, " ·rec"),
-            (skipped, " ·skip"),
-        ]
-        .iter()
-        .filter(|m| m.0)
-        .map(|m| m.1)
-        .collect();
-
         let summary = div()
             .id(("channel", c))
             .cursor_pointer()
@@ -309,6 +377,7 @@ impl Client {
             .gap_3()
             .px_4()
             .py_2()
+            .hover(|style| style.bg(rgb(PANEL)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.expanded = (!expanded).then_some(c);
                 cx.notify();
@@ -330,17 +399,28 @@ impl Client {
                     .overflow_hidden()
                     .child(
                         div()
-                            .truncate()
-                            .text_color(rgb(color))
-                            .child(format!("{}{marks}", channel.name)),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(color))
+                                    .child(channel.name.clone()),
+                            )
+                            // Marks that apply to the channel.
+                            .children(held.then(|| mark("Hold", HOLD)))
+                            .children(priority.then(|| mark("Pri", PRIORITY)))
+                            .children(recorded.then(|| mark("Rec", ERROR_TEXT)))
+                            .children(skipped.then(|| mark("Skip", MUTED))),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .truncate()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{} · {}", channel.label, channel.description)),
-                    ),
+                    .child(div().text_sm().truncate().text_color(rgb(MUTED)).child(
+                        match channel.description.as_str() {
+                            "" => channel.label.clone(),
+                            description => format!("{} · {description}", channel.label),
+                        },
+                    )),
             )
             // Traffic that can't be listened to: shown, never played.
             .when_some(encrypted, |row, label| {
@@ -456,14 +536,22 @@ impl Client {
                         ))
                     }),
             )
-            .when(self.status.log.is_empty(), |log| log.child(note("Nothing heard yet.")))
+            .when(self.status.log.is_empty(), |log| {
+                log.child(note("Nothing heard yet. Calls appear here as they come in."))
+            })
             .children(self.status.log.iter().map(|call| {
                 let detail = format!(
-                    "{}  ·  {:+.0} dB  ·  {}{}",
+                    "{}  ·  {:+.0} dB  ·  {}{}{}",
                     call.time,
                     call.snr_db,
                     call.secs.map_or("live".to_string(), |secs| format!("{secs:.0} s")),
                     call.unit.map_or(String::new(), |unit| format!("  ·  unit {unit}")),
+                    // Something else was playing at the time.
+                    if call.played || call.secs.is_none() {
+                        ""
+                    } else {
+                        "  ·  not played"
+                    },
                 );
                 let id = call.id;
                 div()
@@ -515,11 +603,12 @@ impl Client {
             .children(self.systems.iter().enumerate().map(|(i, system)| {
                 let (id, selected) = (system.id, system.selected);
                 let detail = if system.channels == 0 {
-                    "no channels".to_string()
+                    "No channels yet".to_string()
                 } else {
                     format!(
-                        "{} channels · {:.1}–{:.1} MHz",
+                        "{} channel{} · {:.1}–{:.1} MHz",
                         system.channels,
+                        if system.channels == 1 { "" } else { "s" },
                         system.lo_hz / 1e6,
                         system.hi_hz / 1e6
                     )
@@ -541,16 +630,21 @@ impl Client {
                     .gap_3()
                     .px_4()
                     .py_2()
+                    .hover(|style| style.bg(rgb(RAISED)))
                     .when(selected, |row| row.bg(rgb(PANEL)))
                     .on_click(cx.listener(move |this, _, _, _| this.send(ClientMessage::ToggleSystem { id })))
                     .child(
                         div()
                             .flex_none()
-                            .size_3()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size_5()
                             .rounded_sm()
                             .border_1()
-                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
-                            .when(selected, |mark| mark.bg(rgb(ACCENT))),
+                            .border_color(rgb(if selected { ACCENT } else { MUTED }))
+                            .text_xs()
+                            .when(selected, |mark| mark.bg(rgb(ACCENT)).text_color(rgb(BG)).child("✓")),
                     )
                     .child(
                         div()
@@ -601,14 +695,14 @@ impl Client {
             (None, _) => "No receiver found.".to_string(),
         };
         scroller("settings")
-            .child(div().px_4().py_2().child(heading("Settings")))
             .child(note(
                 "These are the scanner's settings: changing one changes it for everyone listening.",
             ))
+            .child(group("Sound"))
             .child(row(
                 "Volume",
                 stepper(
-                    format!("{volume:.1}"),
+                    format!("{:.0}%", volume * 10.),
                     self.asks(
                         button("volume-down", "−", false, ACCENT),
                         move || ClientMessage::SetVolume { volume: volume - 0.5 },
@@ -624,7 +718,7 @@ impl Client {
             .child(row(
                 "Mute",
                 div().child(self.asks(
-                    button("mute", if muted { "Muted" } else { "Off" }, muted, ERROR),
+                    button("mute", if muted { "On" } else { "Off" }, muted, ERROR),
                     move || ClientMessage::SetMuted { muted: !muted },
                     cx,
                 )),
@@ -632,7 +726,7 @@ impl Client {
             .child(row(
                 "Normalize volume",
                 div().child(self.asks(
-                    button("normalize", if normalize { "On" } else { "Off" }, normalize, HOLD),
+                    button("normalize", if normalize { "On" } else { "Off" }, normalize, ACCENT),
                     move || ClientMessage::SetNormalize { on: !normalize },
                     cx,
                 )),
@@ -653,6 +747,7 @@ impl Client {
                     ),
                 ),
             ))
+            .child(group("Scanning"))
             .child(row(
                 "Scan mode",
                 choices().children(options.scan_modes.iter().enumerate().map(|(i, mode)| {
@@ -669,6 +764,7 @@ impl Client {
                     )
                 })),
             ))
+            .child(group("Receiver"))
             .child(row(
                 "Receiver",
                 choices().children(options.devices.iter().enumerate().map(|(i, device)| {
@@ -743,8 +839,9 @@ impl Client {
             .flex()
             .flex_none()
             .bg(rgb(PANEL))
-            .border_b_1()
             .border_color(rgb(BORDER))
+            .when(wide, |bar| bar.border_b_1())
+            .when(!wide, |bar| bar.border_t_1())
             // With a column of their own, the systems need no tab.
             .children(
                 TABS.iter()
@@ -758,6 +855,10 @@ impl Client {
                             .justify_center()
                             .py_3()
                             .text_sm()
+                            .hover(|style| style.bg(rgb(RAISED)))
+                            .when(wide, |item| item.border_b_2())
+                            .when(!wide, |item| item.border_t_2())
+                            .border_color(rgb(if tab == current { ACCENT } else { PANEL }))
                             .text_color(rgb(if tab == current { ACCENT } else { MUTED }))
                             .when(tab == current, |item| item.font_weight(FontWeight::BOLD))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -789,13 +890,12 @@ impl Render for Client {
             Tab::Systems => self.systems(cx),
             Tab::Settings => self.settings(cx),
         };
-        let main = div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(self.tab_bar(wide, cx))
-            .child(body);
+        let main = div().flex_1().flex().flex_col().overflow_hidden().min_w_0();
+        // Within reach of a thumb on a phone.
+        let main = match wide {
+            true => main.child(self.tab_bar(wide, cx)).child(body),
+            false => main.child(body).child(self.tab_bar(wide, cx)),
+        };
         div()
             .size_full()
             .flex()
@@ -879,7 +979,26 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active
         .text_sm()
         .bg(rgb(bg))
         .text_color(rgb(fg))
+        .hover(|style| style.opacity(0.85))
+        .active(|style| style.opacity(0.7))
         .child(label.into())
+}
+
+/// A mark that has been put on a channel.
+fn mark(label: &'static str, color: u32) -> Div {
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .bg(rgb(RAISED))
+        .text_xs()
+        .text_color(rgb(color))
+        .child(label)
+}
+
+/// The title of a group of settings.
+fn group(title: &'static str) -> Div {
+    div().px_4().pt_4().pb_1().child(heading(title))
 }
 
 fn stepper(value: String, down: Stateful<Div>, up: Stateful<Div>) -> Div {

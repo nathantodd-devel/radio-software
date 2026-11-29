@@ -469,7 +469,7 @@ fn open_all(source: &Source) -> Result<Vec<Box<dyn Receiver>>, String> {
     }
     match (devices.is_empty(), source) {
         (false, _) => Ok(devices),
-        (true, Source::Auto) => Err(format!("no receiver found. {}", failures.join(". "))),
+        (true, Source::Auto) => Err(format!("No receiver found. {}", failures.join("; "))),
         // One kind was asked for: its own words will do.
         (true, _) => Err(failures
             .concat()
@@ -496,7 +496,7 @@ fn open_usb(devices: &[UsbDevice]) -> Result<Vec<Box<dyn Receiver>>, String> {
     }
     match (opened.is_empty(), failures.is_empty()) {
         (false, _) => Ok(opened),
-        (true, true) => Err("no receiver found".into()),
+        (true, true) => Err("No receiver found.".into()),
         (true, false) => Err(failures.join(". ")),
     }
 }

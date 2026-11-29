@@ -49,6 +49,42 @@ pub struct Theme {
     pub priority: u32,
     /// Errors, and the Skip, Rec and Mute buttons when on.
     pub error: u32,
+    /// The four above for writing in: the same, unless they are too close
+    /// to what is behind them to read, as some themes' are.
+    pub accent_text: u32,
+    pub hold_text: u32,
+    pub priority_text: u32,
+    pub error_text: u32,
+}
+
+/// Contrast that text needs with what is behind it (WCAG's level AA).
+const LEGIBLE: f32 = 4.5;
+
+/// Red, green and blue, from 0 to 1.
+fn channels(color: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((color >> shift) & 0xff) as f32 / 255.)
+}
+
+fn luminance(color: u32) -> f32 {
+    let [r, g, b] = channels(color).map(|c| match c {
+        c if c <= 0.04045 => c / 12.92,
+        c => ((c + 0.055) / 1.055).powf(2.4),
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// How far apart two colours are to the eye, from 1 to 21.
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `t` of the way from one colour to another.
+fn mix(from: u32, to: u32, t: f32) -> u32 {
+    let (from, to) = (channels(from), channels(to));
+    (0..3).fold(0, |color, i| {
+        (color << 8) | ((from[i] + (to[i] - from[i]) * t) * 255.).round() as u32
+    })
 }
 
 impl Theme {
@@ -63,7 +99,41 @@ impl Theme {
         hold: 0xe0a84c,
         priority: 0x6aa6ff,
         error: 0xe5645c,
+        accent_text: 0x4cc38a,
+        hold_text: 0xe0a84c,
+        priority_text: 0x6aa6ff,
+        error_text: 0xe5645c,
     };
+
+    /// What to write in on top of `color`.
+    pub fn on(&self, color: u32) -> u32 {
+        [self.bg, self.text]
+            .into_iter()
+            .max_by(|a, b| contrast(*a, color).total_cmp(&contrast(*b, color)))
+            .unwrap()
+    }
+
+    /// `color`, or if that is too faint to read on any of `behind`, the
+    /// nearest to it on the way to the text colour that isn't.
+    fn legible(&self, color: u32, behind: &[u32]) -> u32 {
+        (0..=20)
+            .map(|step| mix(color, self.text, step as f32 / 20.))
+            .find(|&c| behind.iter().all(|&behind| contrast(c, behind) >= LEGIBLE))
+            .unwrap_or(self.text)
+    }
+
+    /// Work out the colours that follow from the others.
+    fn derived(mut self) -> Self {
+        let everywhere = [self.bg, self.panel, self.raised];
+        // Held to less on raised parts, where little is written in it: going
+        // all the way would leave it looking the same as the text.
+        self.muted = self.legible(self.muted, &everywhere[..2]);
+        self.accent_text = self.legible(self.accent, &everywhere);
+        self.hold_text = self.legible(self.hold, &everywhere);
+        self.priority_text = self.legible(self.priority, &everywhere);
+        self.error_text = self.legible(self.error, &everywhere);
+        self
+    }
 
     /// The colours by the names theme files use for them.
     fn fields(&mut self) -> [(&'static str, &mut u32); 10] {
@@ -109,11 +179,12 @@ impl Theme {
     }
 }
 
-static CURRENT: RwLock<Theme> = RwLock::new(Theme::DEFAULT);
+/// `None` until a theme is selected.
+static CURRENT: RwLock<Option<Theme>> = RwLock::new(None);
 
 /// The theme in use.
 pub fn theme() -> Theme {
-    *CURRENT.read().unwrap()
+    CURRENT.read().unwrap().unwrap_or(Theme::DEFAULT)
 }
 
 /// Where theme files are looked for.
@@ -157,7 +228,7 @@ pub fn select(name: &str) -> Result<(), String> {
         (Err(_), None) if name == DEFAULT => Ok(Theme::DEFAULT),
         (Err(e), None) => Err(format!("{}: {e}", path.display())),
     };
-    *CURRENT.write().unwrap() = *loaded.as_ref().unwrap_or(&Theme::DEFAULT);
+    *CURRENT.write().unwrap() = Some(loaded.as_ref().unwrap_or(&Theme::DEFAULT).derived());
     loaded.map(|_| ())
 }
 
@@ -179,7 +250,17 @@ mod tests {
         assert!(Theme::parse("[]", "t").is_err());
         // Every theme that comes with the app is valid and sets every colour.
         for (name, json) in BUILT_IN {
-            Theme::parse(json, name).unwrap();
+            // Whatever the theme's colours, what is written in them can be read.
+            let t = Theme::parse(json, name).unwrap().derived();
+            for text in [t.accent_text, t.hold_text, t.priority_text, t.error_text] {
+                for behind in [t.bg, t.panel, t.raised] {
+                    assert!(contrast(text, behind) >= LEGIBLE, "{name}: {text:06x} on {behind:06x}");
+                }
+            }
+            assert!(
+                contrast(t.muted, t.bg).min(contrast(t.muted, t.panel)) >= LEGIBLE,
+                "{name}"
+            );
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(json)
                     .unwrap()

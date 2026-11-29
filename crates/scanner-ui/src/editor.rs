@@ -2,42 +2,17 @@
 //! channel and for importing from RadioReference, shown in place of the
 //! channel list.
 
-use gpui::{AnyElement, App, Context, KeyDownEvent, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, rgb};
 use scanner::plan::{Entry, Kind, Plan};
 use scanner::radioreference::{self, Credentials, Imported};
 
+use crate::ScannerView;
 use crate::theme::theme;
-use crate::{ScannerView, button, section_title};
+use crate::widgets::{TextInput, form_button, segment, segments};
 
-/// Frequencies the Airspy can tune, in MHz.
+/// Frequencies the receivers can tune, in MHz.
 const TUNABLE_MHZ: std::ops::RangeInclusive<f64> = 24.0..=1800.0;
 const FIELD_WIDTH: f32 = 420.;
-
-/// Apply a key press to a line of text being typed: characters are added
-/// at the end, Backspace removes the last, and Ctrl+V pastes. Returns
-/// whether the key was one of those.
-pub fn type_into(text: &mut String, event: &KeyDownEvent, cx: &App) -> bool {
-    let keystroke = &event.keystroke;
-    let modifiers = keystroke.modifiers;
-    if keystroke.key == "backspace" {
-        text.pop();
-    } else if keystroke.key == "v" && (modifiers.control || modifiers.platform) {
-        let pasted = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .unwrap_or_default();
-        text.extend(pasted.chars().filter(|c| !c.is_control()));
-    } else if let Some(typed) = keystroke
-        .key_char
-        .as_ref()
-        .filter(|_| !(modifiers.control || modifiers.platform || modifiers.alt))
-    {
-        text.push_str(typed);
-    } else {
-        return false;
-    }
-    true
-}
 
 /// What kind of channel is being edited.
 #[derive(Clone, Copy, PartialEq)]
@@ -71,7 +46,7 @@ pub enum Editing {
 struct Field {
     label: &'static str,
     hint: &'static str,
-    value: String,
+    value: TextInput,
 }
 
 /// A form that is open.
@@ -83,6 +58,10 @@ pub struct Editor {
     /// Delete was clicked once; a second click does it.
     confirm_delete: bool,
     error: Option<String>,
+    /// Something has been changed that closing would lose.
+    changed: bool,
+    /// Closing was asked for with changes unsaved; a second time does it.
+    confirm_discard: bool,
 }
 
 // Fields of the system form.
@@ -103,7 +82,11 @@ const RR_ID: usize = 3;
 
 impl Editor {
     fn field(label: &'static str, hint: &'static str, value: String) -> Field {
-        Field { label, hint, value }
+        Field {
+            label,
+            hint,
+            value: value.as_str().into(),
+        }
     }
 
     /// The fields that apply to what is being edited.
@@ -120,7 +103,7 @@ impl Editor {
     }
 
     fn text(&self, field: usize) -> &str {
-        self.fields[field].value.trim()
+        self.fields[field].value.text().trim()
     }
 
     /// The channel the form describes, or what is wrong with it.
@@ -187,7 +170,7 @@ impl Editor {
                 .parse()
                 .map_err(|_| format!("{part:?} is not a frequency in MHz"))?;
             if !TUNABLE_MHZ.contains(&mhz) {
-                return Err(format!("{part} MHz is outside what the Airspy can tune"));
+                return Err(format!("{part} MHz is outside what receivers can tune"));
             }
             freqs.push((mhz * 1e6).round());
         }
@@ -209,7 +192,7 @@ impl ScannerView {
                 fields: vec![
                     Editor::field(
                         "Name",
-                        "City Police",
+                        "What it is called in the list, like City Police",
                         system.map(|s| s.name.clone()).unwrap_or_default(),
                     ),
                     Editor::field(
@@ -226,6 +209,8 @@ impl ScannerView {
                 active: NAME,
                 confirm_delete: false,
                 error: None,
+                changed: false,
+                confirm_discard: false,
             },
             window,
         );
@@ -301,6 +286,8 @@ impl ScannerView {
                 active: NAME,
                 confirm_delete: false,
                 error: None,
+                changed: false,
+                confirm_discard: false,
             },
             window,
         );
@@ -338,6 +325,8 @@ impl ScannerView {
                 active: RR_USERNAME,
                 confirm_delete: false,
                 error: None,
+                changed: false,
+                confirm_discard: false,
             },
             window,
         );
@@ -347,18 +336,15 @@ impl ScannerView {
     /// and add it to the database when it arrives.
     fn start_radioreference_import(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.editor else { return };
-        let Editing::RadioReference { county, busy } = &mut editor.what else {
+        let Editing::RadioReference { county, busy: false } = editor.what else {
             return;
         };
-        if *busy {
-            return;
-        }
         let creds = Credentials {
-            username: editor.fields[RR_USERNAME].value.trim().to_string(),
-            password: editor.fields[RR_PASSWORD].value.clone(),
-            app_key: editor.fields[RR_APP_KEY].value.trim().to_string(),
+            username: editor.text(RR_USERNAME).to_string(),
+            password: editor.fields[RR_PASSWORD].value.text().to_string(),
+            app_key: editor.text(RR_APP_KEY).to_string(),
         };
-        let id: Result<i64, _> = editor.fields[RR_ID].value.trim().parse();
+        let id: Result<i64, _> = editor.text(RR_ID).parse();
         let (Ok(id), false) = (
             id,
             creds.username.is_empty() || creds.password.is_empty() || creds.app_key.is_empty(),
@@ -370,8 +356,7 @@ impl ScannerView {
             db.set_setting("rr_username", &creds.username).ok();
             db.set_setting("rr_app_key", &creds.app_key).ok();
         }
-        let county = *county;
-        *busy = true;
+        editor.what = Editing::RadioReference { county, busy: true };
         editor.error = None;
         let fetch = cx.background_executor().spawn(async move {
             if county {
@@ -430,7 +415,28 @@ impl ScannerView {
         }
     }
 
+    /// Close any form that is open, unless that would lose changes: then
+    /// it only says so, and the next time closes it. Returns whether it is
+    /// closed.
+    pub fn leave_editor(&mut self) -> bool {
+        match &mut self.editor {
+            Some(editor) if editor.changed && !editor.confirm_discard => {
+                editor.confirm_discard = true;
+                editor.error = Some("Your changes aren't saved. Save them, or choose Discard changes.".into());
+                false
+            }
+            editor => {
+                *editor = None;
+                true
+            }
+        }
+    }
+
     fn open_editor(&mut self, editor: Editor, window: &mut Window) {
+        if !self.leave_editor() {
+            return;
+        }
+        self.show_systems = false;
         self.notice = None;
         self.editor = Some(editor);
         self.show_settings = false;
@@ -439,13 +445,15 @@ impl ScannerView {
 
     /// Typing in the open form: Tab moves between fields, Enter saves and
     /// Escape closes without saving.
-    fn editor_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &mut self.editor else { return };
         let visible = editor.visible();
         let at = visible.iter().position(|&f| f == editor.active).unwrap_or(0);
         match event.keystroke.key.as_str() {
-            "escape" => self.editor = None,
-            "enter" => self.save_editor(cx),
+            "escape" => {
+                self.leave_editor();
+            }
+            "enter" => self.save_editor(false, window, cx),
             "tab" => {
                 let step = if event.keystroke.modifiers.shift {
                     visible.len() - 1
@@ -456,8 +464,14 @@ impl ScannerView {
             }
             _ => {
                 let active = editor.active;
-                if !type_into(&mut editor.fields[active].value, event, cx) {
+                let before = editor.fields[active].value.text().to_string();
+                if !editor.fields[active].value.key(event, cx) {
                     return;
+                }
+                if editor.fields[active].value.text() != before {
+                    editor.changed = true;
+                    editor.confirm_discard = false;
+                    editor.error = None;
                 }
                 editor.confirm_delete = false;
             }
@@ -467,8 +481,10 @@ impl ScannerView {
     }
 
     /// Write the form to the database and rescan with the result. On a
-    /// problem the form stays open and says what it is.
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    /// problem the form stays open and says what it is. Afterwards a form
+    /// for a channel opens if there is `another` to add, or if a new system
+    /// has none yet.
+    fn save_editor(&mut self, another: bool, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.editor.as_ref().map(|e| &e.what),
             Some(Editing::RadioReference { .. })
@@ -491,15 +507,27 @@ impl ScannerView {
                     }
                     None => db.add_system(editor.text(NAME), editor.text(LOCATION), &Plan::default())?,
                 };
-                db.set_p25_frequencies(id, &sites)
+                db.set_p25_frequencies(id, &sites)?;
+                Ok(Some(id))
             })(),
             Editing::Channel { system, entry, mode } => editor
                 .channel(entry, *mode)
-                .and_then(|channel| db.save_channel(*system, &channel).map(|_| ())),
-            Editing::RadioReference { .. } => Ok(()),
+                .and_then(|channel| db.save_channel(*system, &channel))
+                .map(|_| Some(*system)),
+            Editing::RadioReference { .. } => Ok(None),
         };
+        let new_system = matches!(editor.what, Editing::System(None));
         match saved {
-            Ok(()) => self.close_editor(),
+            Ok(system) => {
+                // A new system is made to be scanned.
+                if let (true, Some(id)) = (new_system, system) {
+                    self.selected.push(id);
+                }
+                self.close_editor();
+                if let (true, Some(id)) = (another || new_system, system) {
+                    self.edit_channel(id, None, window);
+                }
+            }
             Err(e) => self.editor.as_mut().unwrap().error = Some(e),
         }
     }
@@ -566,33 +594,42 @@ impl ScannerView {
         let mut page = div()
             .id("editor")
             .track_focus(&self.editor_focus)
-            .on_key_down(cx.listener(|this, event, _, cx| this.editor_key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.editor_key(event, window, cx)))
             .flex_1()
             .h_full()
+            .min_h_0()
             .overflow_y_scroll()
-            .child(section_title(title));
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            );
 
         if let Editing::Channel { mode, .. } = &editor.what {
             let current = *mode;
             page = page.child(
                 div()
                     .flex()
-                    .gap_1()
                     .px_4()
                     .py_2()
-                    .children(Mode::ALL.iter().map(|&(mode, label)| {
-                        button(label, label, mode == current, theme().accent).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                    .child(segments().children(Mode::ALL.iter().map(|&(mode, label)| {
+                        segment(label, label, mode == current)
+                            .tab_stop(false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(editor) = &mut this.editor
                                     && let Editing::Channel { mode: chosen, .. } = &mut editor.what
                                 {
                                     *chosen = mode;
                                     editor.active = NAME;
+                                    editor.changed = true;
                                 }
                                 cx.notify();
-                            },
-                        ))
-                    })),
+                            }))
+                    }))),
             );
         }
 
@@ -601,21 +638,20 @@ impl ScannerView {
             page = page.child(
                 div()
                     .flex()
-                    .gap_1()
                     .px_4()
                     .py_2()
-                    .children(choices.map(|(choice, label)| {
-                        button(label, label, choice == county, theme().accent).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                    .child(segments().children(choices.map(|(choice, label)| {
+                        segment(label, label, choice == county)
+                            .tab_stop(false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(editor) = &mut this.editor
                                     && let Editing::RadioReference { county, .. } = &mut editor.what
                                 {
                                     *county = choice;
                                 }
                                 cx.notify();
-                            },
-                        ))
-                    })),
+                            }))
+                    }))),
             );
         }
 
@@ -624,10 +660,10 @@ impl ScannerView {
             let Field { label, hint, value } = &editor.fields[field];
             let active = field == editor.active;
             // Passwords are shown as dots.
-            let value = &if is_import && field == RR_PASSWORD {
-                "•".repeat(value.chars().count())
-            } else {
-                value.clone()
+            let masked = is_import && field == RR_PASSWORD;
+            let shown = match masked {
+                true => "•".repeat(value.text().chars().count()),
+                false => value.text().to_string(),
             };
             page = page.child(
                 div()
@@ -637,7 +673,7 @@ impl ScannerView {
                     .child(
                         div()
                             .id(("field", field))
-                            .w(px(FIELD_WIDTH))
+                            .max_w(px(FIELD_WIDTH))
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -652,15 +688,16 @@ impl ScannerView {
                                 window.focus(&this.editor_focus);
                                 cx.notify();
                             }))
-                            .child(match (value.is_empty(), active) {
-                                (true, false) => div().text_color(rgb(theme().muted)).child(*hint),
-                                (_, true) => div().child(format!("{value}▏")),
-                                (false, false) => div().child(value.clone()),
+                            .child(match (shown.is_empty(), active) {
+                                (_, true) => div().child(value.with_caret(masked)),
+                                // Holds the place of a line of text.
+                                (true, false) => div().child(" "),
+                                (false, false) => div().child(shown),
                             }),
                     )
-                    .when(active && !value.is_empty(), |field| {
-                        field.child(div().text_xs().text_color(rgb(theme().muted)).child(*hint))
-                    }),
+                    // Always there, so that nothing moves as fields are
+                    // filled in, and help isn't mistaken for a value.
+                    .child(div().pt_1().text_xs().text_color(rgb(theme().muted)).child(*hint)),
             );
         }
 
@@ -670,18 +707,19 @@ impl ScannerView {
                     .px_4()
                     .py_2()
                     .text_sm()
-                    .text_color(rgb(theme().error))
+                    .text_color(rgb(theme().error_text))
                     .child(error.clone()),
             );
         }
 
         let mut actions = div()
             .flex()
+            .flex_wrap()
             .gap_2()
             .px_4()
             .py_3()
             .child(
-                button(
+                form_button(
                     "save",
                     match (is_import, importing) {
                         (false, _) => "Save",
@@ -691,21 +729,41 @@ impl ScannerView {
                     !importing,
                     theme().accent,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.save_editor(cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.save_editor(false, window, cx);
                     cx.notify();
                 })),
             )
             .child(
-                button("cancel", "Cancel", false, theme().accent).on_click(cx.listener(|this, _, _, cx| {
-                    this.editor = None;
+                form_button(
+                    "cancel",
+                    if editor.confirm_discard {
+                        "Discard changes"
+                    } else {
+                        "Cancel"
+                    },
+                    editor.confirm_discard,
+                    theme().error,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.leave_editor();
                     cx.notify();
                 })),
             );
+        if matches!(&editor.what, Editing::Channel { entry, .. } if entry.channel_id.is_none()) {
+            actions = actions.child(
+                form_button("save-another", "Save and add another", false, theme().accent).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.save_editor(true, window, cx);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
         if exists {
             if matches!(editor.what, Editing::Channel { .. }) {
                 for (id, label, up) in [("move-up", "Move up", true), ("move-down", "Move down", false)] {
-                    actions = actions.child(button(id, label, false, theme().accent).on_click(cx.listener(
+                    actions = actions.child(form_button(id, label, false, theme().accent).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.move_edited(up);
                             cx.notify();
@@ -714,20 +772,25 @@ impl ScannerView {
                 }
             }
             if let Editing::System(Some(system)) = editor.what {
-                actions = actions.child(button("add-channel", "Add channel", false, theme().accent).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.edit_channel(system, None, window);
-                        cx.notify();
-                    }),
-                ));
+                actions = actions.child(
+                    form_button("add-channel", "Add channel", false, theme().accent).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.edit_channel(system, None, window);
+                            cx.notify();
+                        },
+                    )),
+                );
             }
-            let label = if editor.confirm_delete {
-                "Click again to delete"
-            } else {
-                "Delete"
+            let label = match (&editor.what, editor.confirm_delete) {
+                (_, false) => "Delete…".to_string(),
+                (Editing::System(Some(id)), true) => {
+                    let channels = self.systems.iter().find(|s| s.id == *id).map_or(0, |s| s.channels);
+                    format!("Delete it and its {channels} channels?")
+                }
+                (_, true) => "Really delete it?".to_string(),
             };
-            actions = actions.child(div().flex_1()).child(
-                button("delete", label, editor.confirm_delete, theme().error).on_click(cx.listener(
+            actions = actions.max_w(px(720.)).child(div().flex_1()).child(
+                form_button("delete", label, editor.confirm_delete, theme().error).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.delete_edited();
                         cx.notify();

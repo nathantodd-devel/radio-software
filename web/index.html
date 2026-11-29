@@ -2,7 +2,8 @@
 <html lang="en">
     <head>
         <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0" />
+        <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1.0" />
+        <meta name="theme-color" content="#1c2027" />
         <title>Digital Mobile Police Scanner</title>
         <link data-trunk rel="icon" type="image/svg+xml" href="../icons/dmps-icon.svg" />
         <link data-trunk rel="rust" data-bin="scanner-web-client" data-bindgen-target="web" data-wasm-opt="0" />
@@ -26,6 +27,51 @@
                 outline: none;
                 -webkit-user-select: none;
                 user-select: none;
+            }
+            /* Until the app, which is several megabytes, has drawn something. */
+            #loading {
+                position: fixed;
+                inset: 0;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                padding: 16px;
+                text-align: center;
+                color: #e6e9ee;
+                font: 16px/1.5 system-ui, sans-serif;
+            }
+            #loading p {
+                color: #8b93a1;
+                font-size: 14px;
+            }
+            #loading .bar {
+                width: 160px;
+                height: 4px;
+                margin-top: 8px;
+                overflow: hidden;
+                border-radius: 2px;
+                background: #2a303a;
+            }
+            #loading .bar::after {
+                content: "";
+                display: block;
+                width: 40%;
+                height: 100%;
+                border-radius: 2px;
+                background: #4cc38a;
+                animation: loading 1.2s ease-in-out infinite alternate;
+            }
+            @keyframes loading {
+                to {
+                    transform: translateX(150%);
+                }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                #loading .bar::after {
+                    animation: none;
+                }
             }
             #notice {
                 display: none;
@@ -141,6 +187,17 @@
                 font: inherit;
                 cursor: pointer;
             }
+            #editor button:hover {
+                filter: brightness(1.15);
+            }
+            #editor :is(button, input, textarea):focus-visible {
+                outline: 2px solid #6aa6ff;
+                outline-offset: 1px;
+            }
+            #editor button:disabled {
+                opacity: 0.5;
+                cursor: default;
+            }
             #editor button.main {
                 background: #4cc38a;
                 color: #121318;
@@ -148,7 +205,22 @@
             }
             #editor button.danger {
                 margin-left: auto;
-                color: #e5645c;
+                color: #f08a83;
+            }
+            @media (max-width: 480px) {
+                #editor {
+                    padding: 8px;
+                }
+                #editor form {
+                    padding: 14px;
+                }
+                #editor textarea {
+                    height: 30vh;
+                }
+                #editor .row {
+                    flex-direction: column;
+                    gap: 0;
+                }
             }
             #editor #editor-said {
                 min-height: 1.4em;
@@ -163,7 +235,12 @@
         </style>
     </head>
     <body>
-        <div id="editor">
+        <div id="loading" role="status">
+            <strong>Digital Mobile Police Scanner</strong>
+            <p>Loading. The first time takes a moment.</p>
+            <div class="bar"></div>
+        </div>
+        <div id="editor" role="dialog" aria-modal="true" aria-labelledby="editor-title">
             <form onsubmit="return false">
                 <h1 id="editor-title">Import a system</h1>
                 <div class="row">
@@ -178,8 +255,8 @@
                     </div>
                 </div>
                 <label for="editor-text">Channels</label>
-                <textarea id="editor-text" spellcheck="false"></textarea>
-                <div class="help">
+                <textarea id="editor-text" spellcheck="false" aria-describedby="editor-help"></textarea>
+                <div class="help" id="editor-help">
                     One channel a line: <code>488.3125, 114.8, w, Name, Description</code> (the tone may be a DCS code
                     like <code>D023</code>, or <code>-</code>; <code>w</code> is wide FM, <code>n</code> narrow,
                     <code>p25</code> digital with a NAC in place of the tone). For a trunked P25 system:
@@ -205,13 +282,21 @@
                 let socket = null;
                 let editing = null; // the id of the system being edited, or null when importing
                 let removing = false;
+                let discarding = false; // leaving was asked for with changes unsaved
+                let original = ""; // what the form held when it was opened
+                let opened = 0; // counts openings, so that a late reply closes only its own
+                const contents = () => JSON.stringify(["name", "county", "text"].map((field) => el(field).value));
+                const busy = (on) => {
+                    el("save").disabled = el("remove").disabled = on;
+                };
                 const say = (text, error) => {
                     el("said").textContent = text;
-                    el("said").style.color = error ? "#e5645c" : "#4cc38a";
+                    el("said").style.color = error ? "#f08a83" : "#4cc38a";
                 };
                 const send = (message) => {
                     if (!socket || socket.readyState !== WebSocket.OPEN) {
-                        say("Not connected to the scanner.", true);
+                        busy(false);
+                        say("Not connected to the scanner. Nothing you typed is lost: try again in a moment.", true);
                         return;
                     }
                     socket.send(JSON.stringify(message));
@@ -219,7 +304,14 @@
                 const connect = () => {
                     const scheme = location.protocol === "https:" ? "wss" : "ws";
                     socket = new WebSocket(scheme + "://" + location.host + "/ws");
-                    socket.onclose = () => setTimeout(connect, 2000);
+                    socket.onclose = () => {
+                        // Whatever was being waited for isn't coming.
+                        if (el("save").disabled) {
+                            busy(false);
+                            say("The connection to the scanner was lost. Try again in a moment.", true);
+                        }
+                        setTimeout(connect, 2000);
+                    };
                     socket.onmessage = (event) => {
                         if (typeof event.data !== "string") return;
                         const message = JSON.parse(event.data);
@@ -233,22 +325,32 @@
                             el("name").value = message.name;
                             el("county").value = message.county;
                             el("text").value = message.text;
+                            original = contents();
+                            busy(false);
+                            say("", false);
                         } else if (message.type === "notice" && el().style.display === "block") {
                             say(message.text, message.error);
                             // Done: leave what was said up for a moment.
-                            if (!message.error) setTimeout(close, 900);
+                            const this_one = opened;
+                            if (message.error) busy(false);
+                            else setTimeout(() => opened === this_one && close(), 1500);
                         }
                     };
                 };
                 const open = (id) => {
                     editing = id;
-                    removing = false;
+                    removing = discarding = false;
+                    opened++;
+                    el("cancel").textContent = "Cancel";
                     el("title").textContent = id === null ? "Import a system" : "Edit system";
                     el("save").textContent = id === null ? "Import" : "Save";
                     el("remove").style.display = id === null ? "none" : "";
                     el("remove").textContent = "Remove system";
                     for (const field of ["name", "county", "text"]) el(field).value = "";
-                    say("", false);
+                    original = contents();
+                    say(id === null ? "" : "Loading…", false);
+                    // Nothing to save until it has arrived.
+                    busy(id !== null);
                     el().style.display = "block";
                     if (id !== null) send({ type: "system_text", id });
                     el(id === null ? "name" : "text").focus();
@@ -257,7 +359,36 @@
                     el().style.display = "none";
                     document.querySelector("canvas")?.focus();
                 };
-                el("cancel").onclick = close;
+                // Close it, unless that would lose changes: then ask first.
+                const leave = () => {
+                    if (contents() !== original && !discarding && !el("save").disabled) {
+                        discarding = true;
+                        el("cancel").textContent = "Discard changes";
+                        say("Your changes aren't saved.", true);
+                        return;
+                    }
+                    close();
+                };
+                el("cancel").onclick = leave;
+                el().addEventListener("input", () => {
+                    discarding = removing = false;
+                    el("cancel").textContent = "Cancel";
+                    el("remove").textContent = "Remove system";
+                });
+                el().addEventListener("keydown", (event) => {
+                    if (event.key === "Escape") leave();
+                    // Tab stays within the form.
+                    if (event.key !== "Tab") return;
+                    const stops = [...el().querySelectorAll("input:not([hidden]), textarea, button")].filter(
+                        (stop) => !stop.disabled && stop.offsetParent,
+                    );
+                    const [first, last] = [stops[0], stops[stops.length - 1]];
+                    const [from, to] = event.shiftKey ? [first, last] : [last, first];
+                    if (document.activeElement === from) {
+                        event.preventDefault();
+                        to.focus();
+                    }
+                });
                 el("load").onclick = () => el("file").click();
                 el("file").onchange = async () => {
                     const file = el("file").files[0];
@@ -270,13 +401,14 @@
                     const fields = { name: el("name").value, county: el("county").value, text: el("text").value };
                     if (!fields.text.trim()) return say("There are no channels to save.", true);
                     say("Saving…", false);
+                    busy(true);
                     send(editing === null ? { type: "import", ...fields } : { type: "replace_system", id: editing, ...fields });
                 };
                 el("remove").onclick = () => {
                     // Asked twice: there is no undoing it.
                     if (!removing) {
                         removing = true;
-                        el("remove").textContent = "Really remove it?";
+                        el("remove").textContent = "Really remove it and its channels?";
                         return;
                     }
                     send({ type: "remove_system", id: editing });
@@ -292,6 +424,21 @@
                     edit: (id) => setTimeout(() => open(id), 0),
                 };
                 connect();
+            })();
+        </script>
+        <script>
+            // The app has started once it has put its canvas on the page, and
+            // has drawn something a couple of frames later.
+            (() => {
+                const loading = document.getElementById("loading");
+                const done = () => requestAnimationFrame(() => requestAnimationFrame(() => loading.remove()));
+                if (document.querySelector("canvas")) return done();
+                const watcher = new MutationObserver(() => {
+                    if (!document.querySelector("canvas")) return;
+                    watcher.disconnect();
+                    done();
+                });
+                watcher.observe(document.body, { childList: true, subtree: true });
             })();
         </script>
         <!-- Shown instead of the app when this browser can't run it, saying how to make it able to. -->

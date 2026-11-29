@@ -189,12 +189,15 @@ The installer is built from [`installer/dmps.iss`](installer/dmps.iss) with
 scanner-ui
 ```
 
-- **Sidebar:** the systems in your database, grouped by location. Click one to scan it; click
-  more to scan them together. Each has an **Edit** button; **New…**, **Import…** and
-  **RadioReference…** are at the bottom.
-- **Header:** squelch and volume, mute, and **Settings**.
-- **Channel list:** each row shows a live signal meter, call count and last-heard time, with
-  these buttons:
+- **Systems:** the systems in your database, grouped by location. Tick one to scan it; tick more to
+  scan them together. Each has an **Edit** button; **From file…**, **New…** and
+  **RadioReference…** under the list add more. In a narrow window the list is behind the
+  **Systems** button.
+- **Header:** squelch and volume sliders, **Mute**, **Settings**, and **Pause**, which stops
+  scanning and lets other programs use the receiver.
+- **Now playing:** what is on the air, with buttons to hold it, skip it, or replay the last call.
+- **Channel list:** each row shows a live signal meter (the mark on it is the squelch), call
+  count and last-heard time, with these buttons:
 
   | Button | Effect |
   |---|---|
@@ -207,6 +210,22 @@ scanner-ui
 - **Search box:** type to narrow the channels and the activity log; **Active** and **Heard**
   filter to channels transmitting now or heard since the scan started.
 - **Activity log:** recent calls with time, signal strength and length. ▶ replays a finished call.
+  "Not played" marks a call that came in while another was playing. In a window without room
+  for it beside the channels, switch to it above them.
+
+Resting the mouse on a button says what it does. Keyboard shortcuts:
+
+| Key | Does |
+|---|---|
+| `/` or Ctrl+F | Search channels and calls |
+| H | Hold the channel that is playing, or stop holding |
+| S | Skip the channel that is playing |
+| R | Replay the last call, or stop replaying |
+| M | Mute |
+| P | Pause or resume scanning |
+| Ctrl+, | Open or close Settings |
+| Esc | Close Settings, stop replaying, or clear the search |
+| Tab | Move between controls; Space presses one, the arrow keys move a slider |
 
 ### Settings
 

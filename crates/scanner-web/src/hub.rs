@@ -72,6 +72,9 @@ pub struct Hub {
     history: History,
     /// Why nothing is being scanned, when nothing is.
     problem: Option<String>,
+    /// No sound, for anyone. Kept here so that it outlasts the scan being
+    /// restarted.
+    muted: bool,
     /// Also play through this computer's speakers.
     local_audio: bool,
     clients: Clients,
@@ -93,6 +96,7 @@ impl Hub {
             session: None,
             history: History::default(),
             problem: None,
+            muted: false,
             local_audio,
             clients,
         }
@@ -195,6 +199,7 @@ impl Hub {
                 let history = std::mem::take(&mut self.history);
                 let session = Session::start_with_audio(plan, config, volume, squelch_db, history, audio);
                 session.controls.set_normalize(self.settings.normalize);
+                session.controls.set_muted(self.muted);
                 self.session = Some(session);
             }
             Err(e) => self.problem = Some(e),
@@ -262,7 +267,7 @@ impl Hub {
         ServerMessage::Options(Options {
             volume: s.volume,
             squelch_db: s.squelch_db,
-            muted: self.session.as_ref().is_some_and(|session| session.controls.muted()),
+            muted: self.muted,
             normalize: s.normalize,
             gain: s.gain,
             ppm: s.ppm,
@@ -492,6 +497,7 @@ impl Hub {
                 }
             }
             ClientMessage::SetMuted { muted } => {
+                self.muted = muted;
                 if let Some(session) = &self.session {
                     session.controls.set_muted(muted);
                 }
